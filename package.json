@@ -8,6 +8,7 @@
     "dev": "node --watch server/index.js",
     "test": "node --test",
     "build:netlify": "node scripts/netlify-build.js",
+    "build:android:config": "node scripts/configure-mobile.js",
     "cap:sync": "npx cap sync",
     "cap:android": "npx cap open android",
     "cap:ios": "npx cap open ios"
