@@ -91,8 +91,16 @@ app.delete('/api/me', auth, wrap(async (req, res) => {
 const sockets = new Map();   // userId -> Set(socketId)
 const userRoom = new Map();  // userId -> room code
 const rooms = new Map();     // code -> Room
+const voiceSockets = new Map(); // socketId -> { code, userId, username }
 // offline = no connection, online = free to invite, in_game = inside a game room
 const statusOf = id => !(sockets.get(id) && sockets.get(id).size) ? 'offline' : userRoom.has(id) ? 'in_game' : 'online';
+
+function removeVoiceSocket(socketId) {
+  const peer = voiceSockets.get(socketId);
+  if (!peer) return;
+  voiceSockets.delete(socketId);
+  io.to('r:' + peer.code).emit('voice:peer-left', { socketId });
+}
 
 async function announce(uid) {
   const s = statusOf(uid);
@@ -158,6 +166,8 @@ const genCode = () => { let c; do { c = Array.from({ length: 4 }, () => 'ABCDEFG
 function leaveRoom(uid) {
   const code = userRoom.get(uid);
   if (!code) return;
+  const connectedSockets = sockets.get(uid);
+  if (connectedSockets) connectedSockets.forEach(removeVoiceSocket);
   userRoom.delete(uid);
   io.in('u:' + uid).socketsLeave('r:' + code);
   io.to('u:' + uid).emit('room', null);
@@ -200,6 +210,8 @@ function transferTeamToArena(source, arena) {
   rooms.delete(source.code);
   io.to(source.channel).emit('room', null);
   for (const player of members) {
+    const connectedSockets = sockets.get(player.id);
+    if (connectedSockets) connectedSockets.forEach(removeVoiceSocket);
     userRoom.set(player.id, arena.code);
     io.in('u:' + player.id).socketsLeave(source.channel);
     io.in('u:' + player.id).socketsJoin(arena.channel);
@@ -263,6 +275,33 @@ io.on('connection', socket => {
   socket.on('room:leave', () => leaveRoom(me.id));
   socket.on('room:start', () => { const r = rooms.get(userRoom.get(me.id)); const e = r && r.start(me.id); if (e) err(e); });
   socket.on('input', ({ dir } = {}) => { const r = rooms.get(userRoom.get(me.id)); if (r) r.input(me.id, dir); });
+  socket.on('voice:join', () => {
+    const code = userRoom.get(me.id);
+    if (!code || !rooms.has(code) || !socket.rooms.has('r:' + code)) {
+      socket.emit('voice:error', 'Join a game room before turning on voice chat.');
+      return;
+    }
+    const peer = { socketId: socket.id, userId: me.id, username: me.username };
+    const existing = voiceSockets.get(socket.id);
+    if (existing && existing.code !== code) removeVoiceSocket(socket.id);
+    voiceSockets.set(socket.id, { code, userId: me.id, username: me.username });
+    const peers = [...voiceSockets.entries()]
+      .filter(([socketId, other]) => socketId !== socket.id && other.code === code)
+      .map(([socketId, other]) => ({ socketId, userId: other.userId, username: other.username }));
+    socket.emit('voice:peers', peers);
+    socket.to('r:' + code).emit('voice:peer-joined', peer);
+  });
+  socket.on('voice:leave', () => removeVoiceSocket(socket.id));
+  socket.on('voice:signal', ({ target, description, candidate } = {}) => {
+    const sender = voiceSockets.get(socket.id);
+    const recipient = voiceSockets.get(target);
+    if (!sender || !recipient || sender.code !== recipient.code
+        || (!description && !candidate) || (description && typeof description !== 'object')
+        || (candidate && typeof candidate !== 'object')) return;
+    socket.to(target).emit('voice:signal', {
+      from: socket.id, username: me.username, description, candidate
+    });
+  });
   socket.on('arena:create', (options = {}) => {
     const e = createClashArena(me.id, options);
     if (e) err(e);
@@ -306,6 +345,7 @@ io.on('connection', socket => {
   });
 
   socket.on('disconnect', () => {
+    removeVoiceSocket(socket.id);
     const set = sockets.get(me.id);
     set.delete(socket.id);
     if (!set.size) { sockets.delete(me.id); leaveRoom(me.id); announce(me.id); }

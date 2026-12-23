@@ -48,6 +48,7 @@ canvas{width:100%;max-width:600px;background:var(--bg);border:2px solid var(--li
 .players{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:10px 0}
 .pl{background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:8px;text-align:center}.pl.me{border-color:var(--acc)}
 .team{background:var(--inset);border:1px solid var(--line);border-radius:8px;padding:10px;text-align:left}.team.me{border-color:var(--acc)}.team ul{margin:6px 0 0;padding-left:20px}.team li{color:var(--mut);font-size:13px}.team-scores{display:grid;gap:6px}.team-score{display:flex;justify-content:space-between;gap:10px;padding:7px 9px;border-radius:7px;background:var(--inset)}.team-score.out{opacity:.5}
+.voice-peers{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:10px}.voice-peer{padding:5px 9px;border-radius:999px;background:var(--inset);border:1px solid var(--line);font-size:13px}.voice-peer.connected{border-color:var(--acc)}
 .keys{font-size:22px;letter-spacing:4px;min-height:30px}
 .code{font-size:30px;letter-spacing:6px;font-weight:700;color:var(--acc)}
 .pad{display:grid;grid-template-columns:repeat(3,70px);grid-template-rows:repeat(3,60px);gap:8px;justify-content:center;margin-top:12px;touch-action:none}
@@ -158,6 +159,14 @@ canvas{width:100%;max-width:600px;background:var(--bg);border:2px solid var(--li
           <button id="leaveBtn" class="sec">Leave room</button>
         </div>
         <div class="err" id="roomErr"></div>
+      </div>
+      <div class="card center">
+        <h2>Voice chat</h2>
+        <p class="small">Turn on your microphone to talk with players in this room. Use headphones to prevent echo.</p>
+        <button id="voiceBtn" class="sec" type="button">Turn mic on</button>
+        <div class="small" id="voiceStatus" aria-live="polite">Microphone is off.</div>
+        <div class="voice-peers" id="voicePeers" aria-live="polite"></div>
+        <div id="voiceAudio"></div>
       </div>
       <div class="card hidden" id="clashControls">
         <h2>Create or join a Snake Clash</h2>

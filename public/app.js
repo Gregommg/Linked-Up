@@ -7,6 +7,8 @@ const STATUS = { online: 'Online', in_game: 'In a game', offline: 'Offline' };
 let token = localStorage.getItem('token'), me = null, socket = null, room = null;
 let friends = { friends: [], incoming: [], outgoing: [] };
 let frame = null;
+let voiceEnabled = false, localAudioStream = null;
+const voiceConnections = new Map();
 
 async function api(path, method = 'GET', body) {
   const r = await fetch(API + path, {
@@ -55,7 +57,22 @@ async function enter() {
 function connect() {
   socket = io(API || undefined, { auth: { token } });
   socket.on('connect_error', m => { if (m.message === 'auth') logout(); });
-  socket.on('room', r => { if (!r || !room || room.code !== r.code) frame = null; room = r; renderRoom(); });
+  socket.on('room', r => {
+    if (!r || (room && room.code !== r.code)) stopVoice();
+    if (!r || !room || room.code !== r.code) frame = null;
+    room = r; renderRoom(); renderVoice();
+  });
+  socket.on('connect', () => { if (voiceEnabled && localAudioStream) socket.emit('voice:join'); });
+  socket.on('disconnect', closeVoiceConnections);
+  socket.on('voice:peers', peers => peers.forEach(addVoicePeer));
+  socket.on('voice:peer-joined', addVoicePeer);
+  socket.on('voice:peer-left', ({ socketId } = {}) => closeVoicePeer(socketId));
+  socket.on('voice:signal', handleVoiceSignal);
+  socket.on('voice:error', message => {
+    stopVoice();
+    $('voiceStatus').textContent = message;
+    flash('roomErr', message);
+  });
   socket.on('frame', f => {
     frame = f;
     if (room && room.mode === 'clash') {
@@ -214,6 +231,157 @@ function renderRoom() {
   }
   draw();
 }
+
+/* ---------- Voice chat ---------- */
+function renderVoice() {
+  const button = $('voiceBtn');
+  if (!button) return;
+  button.disabled = !room;
+  button.textContent = voiceEnabled ? 'Turn mic off' : 'Turn mic on';
+  button.classList.toggle('sec', !voiceEnabled);
+  const peers = [...voiceConnections.entries()];
+  $('voiceStatus').textContent = !voiceEnabled ? 'Microphone is off.'
+    : peers.some(([, peer]) => peer.connected) ? 'Microphone on. Voice chat connected.'
+      : peers.length ? 'Microphone on. Connecting to players…'
+        : 'Microphone on. Waiting for other players to join voice chat.';
+  $('voicePeers').innerHTML = peers.map(([, peer]) =>
+    `<span class="voice-peer ${peer.connected ? 'connected' : ''}">${esc(peer.username)} · ${peer.connected ? 'Connected' : 'Connecting'}</span>`
+  ).join('');
+}
+
+function closeVoicePeer(socketId) {
+  const peer = voiceConnections.get(socketId);
+  if (!peer) return;
+  peer.pc.close();
+  if (peer.audio) {
+    peer.audio.srcObject = null;
+    peer.audio.remove();
+  }
+  voiceConnections.delete(socketId);
+  renderVoice();
+}
+
+function closeVoiceConnections() {
+  [...voiceConnections.keys()].forEach(closeVoicePeer);
+}
+
+function stopVoice() {
+  if (voiceEnabled && socket && socket.connected) socket.emit('voice:leave');
+  voiceEnabled = false;
+  if (localAudioStream) localAudioStream.getTracks().forEach(track => track.stop());
+  localAudioStream = null;
+  closeVoiceConnections();
+  renderVoice();
+}
+
+function signalVoicePeer(socketId, payload) {
+  if (socket && socket.connected) socket.emit('voice:signal', { target: socketId, ...payload });
+}
+
+function addVoicePeer(peerInfo) {
+  if (!voiceEnabled || !localAudioStream || !peerInfo || !peerInfo.socketId
+      || peerInfo.socketId === socket.id || peerInfo.userId === me.id
+      || voiceConnections.has(peerInfo.socketId)) return;
+
+  const pc = new RTCPeerConnection({
+    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+  });
+  const peer = {
+    pc, username: peerInfo.username || 'Player', connected: false,
+    audio: null, pendingCandidates: []
+  };
+  voiceConnections.set(peerInfo.socketId, peer);
+  localAudioStream.getAudioTracks().forEach(track => pc.addTrack(track, localAudioStream));
+  pc.onicecandidate = event => {
+    if (event.candidate) signalVoicePeer(peerInfo.socketId, { candidate: event.candidate });
+  };
+  pc.ontrack = event => {
+    if (!peer.audio) {
+      peer.audio = document.createElement('audio');
+      peer.audio.autoplay = true;
+      peer.audio.playsInline = true;
+      peer.audio.setAttribute('aria-label', `Voice chat from ${peer.username}`);
+      $('voiceAudio').appendChild(peer.audio);
+    }
+    peer.audio.srcObject = event.streams[0];
+    peer.audio.play().catch(() => {
+      $('voiceStatus').textContent = 'Voice connected. Allow audio playback in your browser to hear players.';
+    });
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === 'connected') {
+      peer.connected = true;
+      renderVoice();
+    } else if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      closeVoicePeer(peerInfo.socketId);
+    }
+  };
+  renderVoice();
+
+  if (socket.id < peerInfo.socketId) {
+    pc.createOffer().then(offer => pc.setLocalDescription(offer))
+      .then(() => signalVoicePeer(peerInfo.socketId, { description: pc.localDescription }))
+      .catch(error => {
+        console.error('Could not start voice connection:', error);
+        closeVoicePeer(peerInfo.socketId);
+        $('voiceStatus').textContent = 'Could not connect to a player. Try turning voice chat off and on.';
+      });
+  }
+}
+
+async function handleVoiceSignal({ from, username, description, candidate } = {}) {
+  if (!voiceEnabled || !localAudioStream || !from) return;
+  let peer = voiceConnections.get(from);
+  if (!peer && description && description.type === 'offer') {
+    addVoicePeer({ socketId: from, username });
+    peer = voiceConnections.get(from);
+  }
+  if (!peer) return;
+  try {
+    if (description) {
+      await peer.pc.setRemoteDescription(description);
+      if (description.type === 'offer') {
+        const answer = await peer.pc.createAnswer();
+        await peer.pc.setLocalDescription(answer);
+        signalVoicePeer(from, { description: peer.pc.localDescription });
+      }
+      for (const queuedCandidate of peer.pendingCandidates.splice(0)) {
+        await peer.pc.addIceCandidate(queuedCandidate);
+      }
+    }
+    if (candidate) {
+      if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(candidate);
+      else peer.pendingCandidates.push(candidate);
+    }
+  } catch (error) {
+    console.error('Could not complete voice signaling:', error);
+    $('voiceStatus').textContent = 'Voice connection failed. Try turning voice chat off and on.';
+  }
+}
+
+$('voiceBtn').onclick = async () => {
+  if (voiceEnabled) { stopVoice(); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof RTCPeerConnection === 'undefined') {
+    $('voiceStatus').textContent = 'Microphone access requires HTTPS or localhost and a supported browser.';
+    return;
+  }
+  $('voiceBtn').disabled = true;
+  $('voiceStatus').textContent = 'Requesting microphone access…';
+  try {
+    localAudioStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    voiceEnabled = true;
+    socket.emit('voice:join');
+    renderVoice();
+  } catch (error) {
+    localAudioStream = null;
+    $('voiceStatus').textContent = error.name === 'NotAllowedError'
+      ? 'Microphone permission was denied. Allow microphone access in your browser settings.'
+      : 'Could not access the microphone. Check that it is connected and available.';
+  } finally {
+    $('voiceBtn').disabled = !room;
+  }
+};
+
 function renderClashScores(teams) {
   $('clashScores').innerHTML = teams.map(team => `<div class="team-score ${team.alive === false ? 'out' : ''}">
     <span>${esc(team.name)}'s team${team.alive === false ? ' · Eliminated' : room.crashRule === 'respawn' && team.lives ? ' · ' + team.lives + ' lives' : ''}</span>
