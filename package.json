@@ -4,23 +4,31 @@
   "description": "Cooperative multiplayer snake: every player controls one direction of a shared snake.",
   "main": "server/index.js",
   "scripts": {
+    "prestart": "npm run build:client",
     "start": "node server/index.js",
+    "predev": "npm run build:client",
     "dev": "node --watch server/index.js",
     "test": "node --test",
-    "build:netlify": "node scripts/netlify-build.js",
+    "build:client": "node scripts/build-client.js",
+    "build:netlify": "npm run build:client && node scripts/netlify-build.js",
     "build:android:config": "node scripts/configure-mobile.js",
-    "cap:sync": "npx cap sync",
-    "cap:android": "npx cap open android",
-    "cap:ios": "npx cap open ios"
+    "cap": "node scripts/capacitor-cli.js",
+    "cap:sync": "npm run cap -- sync",
+    "cap:android": "npm run cap -- open android",
+    "cap:ios": "npm run cap -- open ios"
   },
   "dependencies": {
+    "@capacitor/push-notifications": "^6.0.2",
     "bcryptjs": "^2.4.3",
     "cors": "^2.8.5",
     "dotenv": "^16.4.5",
+    "esbuild": "^0.28.2",
     "express": "^4.19.2",
+    "firebase-admin": "^14.7.0",
     "jsonwebtoken": "^9.0.2",
     "pg": "^8.16.3",
-    "socket.io": "^4.7.5"
+    "socket.io": "^4.7.5",
+    "web-push": "^4.0.0"
   },
   "devDependencies": {
     "@capacitor/android": "^6.1.0",
@@ -29,6 +37,6 @@
     "@capacitor/ios": "^6.1.0"
   },
   "overrides": {
-    "tar": "^7.5.21"
+    "tar": "^8.0.2"
   }
 }

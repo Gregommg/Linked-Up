@@ -35,6 +35,24 @@ async function initializeDatabase() {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS friendships_unique_pair_idx
       ON friendships (LEAST(requester, recipient), GREATEST(requester, recipient));
+    CREATE TABLE IF NOT EXISTS push_subscriptions (
+      id UUID PRIMARY KEY,
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      platform TEXT NOT NULL CHECK (platform IN ('web', 'android')),
+      endpoint TEXT,
+      token TEXT,
+      subscription JSONB,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CHECK (
+        (platform = 'web' AND endpoint IS NOT NULL AND token IS NULL AND subscription IS NOT NULL)
+        OR (platform = 'android' AND token IS NOT NULL AND endpoint IS NULL AND subscription IS NULL)
+      )
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS push_subscriptions_web_endpoint_idx
+      ON push_subscriptions (endpoint) WHERE platform = 'web';
+    CREATE UNIQUE INDEX IF NOT EXISTS push_subscriptions_android_token_idx
+      ON push_subscriptions (token) WHERE platform = 'android';
   `);
 }
 
@@ -176,6 +194,49 @@ async function deleteFriendshipBetween(userId, otherId) {
   );
 }
 
+async function saveWebPushSubscription({ id, userId, endpoint, subscription }) {
+  await pool.query(
+    `INSERT INTO push_subscriptions (id, user_id, platform, endpoint, subscription)
+     VALUES ($1, $2, 'web', $3, $4::jsonb)
+     ON CONFLICT (endpoint) WHERE platform = 'web'
+     DO UPDATE SET user_id = EXCLUDED.user_id, subscription = EXCLUDED.subscription, updated_at = NOW()`,
+    [id, userId, endpoint, JSON.stringify(subscription)]
+  );
+}
+
+async function saveAndroidPushSubscription({ id, userId, token }) {
+  await pool.query(
+    `INSERT INTO push_subscriptions (id, user_id, platform, token)
+     VALUES ($1, $2, 'android', $3)
+     ON CONFLICT (token) WHERE platform = 'android'
+     DO UPDATE SET user_id = EXCLUDED.user_id, updated_at = NOW()`,
+    [id, userId, token]
+  );
+}
+
+async function getPushSubscriptions(userId) {
+  const { rows } = await pool.query(
+    `SELECT platform, endpoint, token, subscription
+     FROM push_subscriptions WHERE user_id = $1`,
+    [userId]
+  );
+  return rows;
+}
+
+async function deleteWebPushSubscription(userId, endpoint) {
+  await pool.query(
+    `DELETE FROM push_subscriptions WHERE user_id = $1 AND platform = 'web' AND endpoint = $2`,
+    [userId, endpoint]
+  );
+}
+
+async function deleteAndroidPushSubscription(userId, token) {
+  await pool.query(
+    `DELETE FROM push_subscriptions WHERE user_id = $1 AND platform = 'android' AND token = $2`,
+    [userId, token]
+  );
+}
+
 async function saveClashHighScores(results) {
   const client = await pool.connect();
   try {
@@ -216,6 +277,11 @@ module.exports = {
   updateFriendshipStatus,
   deleteFriendshipById,
   deleteFriendshipBetween,
+  saveWebPushSubscription,
+  saveAndroidPushSubscription,
+  getPushSubscriptions,
+  deleteWebPushSubscription,
+  deleteAndroidPushSubscription,
   saveClashHighScores,
   isHighScoreVisibility
 };

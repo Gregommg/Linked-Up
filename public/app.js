@@ -8,6 +8,16 @@ let token = localStorage.getItem('token'), me = null, socket = null, room = null
 let friends = { friends: [], incoming: [], outgoing: [] };
 let frame = null;
 let voiceEnabled = false, localAudioStream = null;
+let pushConfig = null, webPushSubscription = null, fcmToken = null;
+let nativePushListenersReady = false;
+let pendingNativeRegistration = null, nativeRegistrationTimer = null;
+let pendingRoomInvite = (() => {
+  const params = new URLSearchParams(location.search);
+  const code = params.get('invite');
+  if (!code) return null;
+  history.replaceState(null, '', location.pathname + location.hash);
+  return { code, teamId: params.get('teamId') };
+})();
 const voiceConnections = new Map();
 
 async function api(path, method = 'GET', body) {
@@ -45,14 +55,31 @@ async function authDone(r) { token = r.token; localStorage.setItem('token', toke
 $('loginForm').onsubmit = async e => { e.preventDefault(); try { await authDone(await api('/api/login', 'POST', { identifier: $('lIdent').value, password: $('lPass').value })); } catch (x) { $('authErr').textContent = x.message; } };
 $('regForm').onsubmit = async e => { e.preventDefault(); try { await authDone(await api('/api/register', 'POST', { username: $('rUser').value, email: $('rEmail').value, password: $('rPass').value })); } catch (x) { $('authErr').textContent = x.message; } };
 $('logoutBtn').onclick = logout;
-function logout() { localStorage.removeItem('token'); token = null; if (socket) socket.disconnect(); location.reload(); }
-$('deleteBtn').onclick = async () => { if (confirm('Permanently delete your account and friends list?')) { try { await api('/api/me', 'DELETE'); logout(); } catch (x) { flash('homeErr', x.message); } } };
+async function logout(accountDeleted = false) {
+  if (!accountDeleted && token) {
+    try {
+      const platform = isNativeApp() ? 'android' : 'web';
+      if (platform === 'android' && fcmToken) {
+        await api('/api/push-subscriptions', 'DELETE', { platform, token: fcmToken });
+      } else if (platform === 'web' && webPushSubscription) {
+        await api('/api/push-subscriptions', 'DELETE', {
+          platform, ...webPushSubscription.toJSON()
+        });
+      }
+    } catch (error) {
+      if (error.status !== 401) console.error('Could not detach push subscription on logout:', error.message);
+    }
+  }
+  localStorage.removeItem('token'); token = null; if (socket) socket.disconnect(); location.reload();
+}
+$('deleteBtn').onclick = async () => { if (confirm('Permanently delete your account and friends list?')) { try { await api('/api/me', 'DELETE'); logout(true); } catch (x) { flash('homeErr', x.message); } } };
 
 /* ---------- Enter app ---------- */
 async function enter() {
   $('authView').classList.add('hidden'); $('appView').classList.remove('hidden');
   $('meName').textContent = '@' + me.username;
   connect(); await Promise.all([loadFriends(), loadHighScores()]);
+  await loadPushSettings();
 }
 function connect() {
   socket = io(API || undefined, { auth: { token } });
@@ -62,7 +89,15 @@ function connect() {
     if (!r || !room || room.code !== r.code) frame = null;
     room = r; renderRoom(); renderVoice();
   });
-  socket.on('connect', () => { if (voiceEnabled && localAudioStream) socket.emit('voice:join'); });
+  socket.on('connect', () => {
+    if (voiceEnabled && localAudioStream) socket.emit('voice:join');
+    if (pendingRoomInvite) {
+      const invite = pendingRoomInvite;
+      pendingRoomInvite = null;
+      if (invite.teamId) socket.emit('arena:teamJoin', { code: invite.code, teamId: invite.teamId });
+      else socket.emit('room:join', { code: invite.code });
+    }
+  });
   socket.on('disconnect', closeVoiceConnections);
   socket.on('voice:peers', peers => peers.forEach(addVoicePeer));
   socket.on('voice:peer-joined', addVoicePeer);
@@ -99,12 +134,15 @@ function connect() {
   });
   socket.on('presence', p => { const f = friends.friends.find(x => x.id === p.userId); if (f) { f.status = p.status; renderFriends(); } });
   socket.on('friends:update', loadFriends);
-  socket.on('invite', i => addBanner(`<b>${esc(i.from)}</b> invited you to play`, 'Join', () => {
-    if (i.teamId) socket.emit('arena:teamJoin', { code: i.code, teamId: i.teamId });
-    else socket.emit('room:join', { code: i.code });
-  }));
+  socket.on('invite', showInvite);
   socket.on('toast', t => addBanner(esc(t)));
   socket.on('err', m => { flash(room ? 'roomErr' : 'homeErr', m); addBanner(esc(m)); });
+}
+function showInvite(invite) {
+  addBanner(`<b>${esc(invite.from)}</b> invited you to play`, 'Join', () => {
+    if (invite.teamId) socket.emit('arena:teamJoin', { code: invite.code, teamId: invite.teamId });
+    else socket.emit('room:join', { code: invite.code });
+  });
 }
 function addBanner(html, label, fn) {
   const d = document.createElement('div'); d.className = 'toast'; d.innerHTML = `<span>${html}</span>`;
@@ -113,6 +151,217 @@ function addBanner(html, label, fn) {
   const x = document.createElement('button'); x.className = 'sec'; x.textContent = '✕'; x.onclick = rm; d.appendChild(x);
   $('banner').appendChild(d); setTimeout(rm, label ? 30000 : 4000);
 }
+
+/* ---------- Push notifications ---------- */
+function isNativeApp() {
+  return !!window.Capacitor && window.Capacitor.isNativePlatform();
+}
+
+function nativeMessaging() {
+  return isNativeApp() ? window.LinkedUpPushNotifications : null;
+}
+
+function updatePushControls(message, enabled = false, available = true) {
+  $('pushStatus').textContent = message;
+  $('pushToggleBtn').textContent = enabled ? 'Disable notifications' : 'Enable notifications';
+  $('pushToggleBtn').disabled = !available;
+}
+
+function base64UrlToBytes(value) {
+  const padded = value + '='.repeat((4 - value.length % 4) % 4);
+  const raw = atob(padded.replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, character => character.charCodeAt(0));
+}
+
+function handleNativeNotification(notification = {}) {
+  const data = notification.data || {};
+  if (data.type === 'friend_request' || data.type === 'friend_accepted') loadFriends();
+  if (data.type === 'game_invite' && data.code) {
+    showInvite({ from: data.from || 'A friend', code: data.code, teamId: data.teamId || null });
+    return;
+  }
+  const title = notification.title || 'Linked Up';
+  const body = notification.body || '';
+  addBanner(`${esc(title)}${body ? ': ' + esc(body) : ''}`);
+}
+
+async function setupNativePushListeners() {
+  const messaging = nativeMessaging();
+  if (!messaging || nativePushListenersReady) return;
+  await messaging.addListener('registration', event => {
+    const registrationPending = !!pendingNativeRegistration;
+    fcmToken = event.value;
+    if (pendingNativeRegistration) {
+      clearTimeout(nativeRegistrationTimer);
+      pendingNativeRegistration.resolve(event.value);
+      pendingNativeRegistration = null;
+    }
+    if (!registrationPending && token && pushConfig?.androidPushEnabled) {
+      api('/api/push-subscriptions', 'POST', { platform: 'android', token: event.value })
+        .catch(error => console.error('Could not update Firebase push registration:', error.message));
+    }
+  });
+  await messaging.addListener('registrationError', event => {
+    const error = new Error(event.error || 'Firebase could not register this device.');
+    if (pendingNativeRegistration) {
+      clearTimeout(nativeRegistrationTimer);
+      pendingNativeRegistration.reject(error);
+      pendingNativeRegistration = null;
+    } else console.error('Firebase push registration failed:', error.message);
+  });
+  await messaging.addListener('pushNotificationReceived', notification => {
+    handleNativeNotification(notification);
+  });
+  await messaging.addListener('pushNotificationActionPerformed', event => {
+    handleNativeNotification(event.notification);
+  });
+  nativePushListenersReady = true;
+}
+
+async function registerNativeDevice() {
+  const messaging = nativeMessaging();
+  await setupNativePushListeners();
+  const tokenResult = new Promise((resolve, reject) => {
+    pendingNativeRegistration = { resolve, reject };
+    nativeRegistrationTimer = setTimeout(() => {
+      pendingNativeRegistration = null;
+      reject(new Error('Firebase did not return a registration token.'));
+    }, 15000);
+  });
+  try {
+    await messaging.register();
+    return await tokenResult;
+  } catch (error) {
+    clearTimeout(nativeRegistrationTimer);
+    pendingNativeRegistration = null;
+    throw error;
+  }
+}
+
+async function loadPushSettings() {
+  const button = $('pushToggleBtn');
+  button.disabled = true;
+  try {
+    pushConfig = await api('/api/notifications/config');
+    if (isNativeApp()) {
+      const messaging = nativeMessaging();
+      if (!messaging) {
+        updatePushControls('Rebuild the Android app with Firebase notification support.', false, false);
+        return;
+      }
+      if (!pushConfig.androidPushEnabled) {
+        updatePushControls('Firebase push notifications are not configured on the server.', false, false);
+        return;
+      }
+      await setupNativePushListeners();
+      const permission = await messaging.checkPermissions();
+      if (permission.receive !== 'granted') {
+        updatePushControls('Allow notifications on this device to receive friend requests and game invites.');
+        return;
+      }
+      fcmToken = await registerNativeDevice();
+      await api('/api/push-subscriptions', 'POST', { platform: 'android', token: fcmToken });
+      updatePushControls('Push notifications are enabled on this device.', true);
+      return;
+    }
+
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      updatePushControls('This browser does not support Web Push notifications.', false, false);
+      return;
+    }
+    if (!pushConfig.webPushEnabled || !pushConfig.webPushPublicKey) {
+      updatePushControls('Web Push notifications are not configured on the server.', false, false);
+      return;
+    }
+    if (!window.isSecureContext) {
+      updatePushControls('Web Push requires HTTPS.', false, false);
+      return;
+    }
+    if (Notification.permission === 'denied') {
+      updatePushControls('Notifications are blocked in this browser’s site settings.', false, false);
+      return;
+    }
+    const registration = await navigator.serviceWorker.ready;
+    webPushSubscription = await registration.pushManager.getSubscription();
+    if (webPushSubscription) {
+      await api('/api/push-subscriptions', 'POST', {
+        platform: 'web', subscription: webPushSubscription.toJSON()
+      });
+      updatePushControls('Push notifications are enabled in this browser.', true);
+    } else {
+      updatePushControls('Get friend requests and game invites when the app is in the background.');
+    }
+  } catch (error) {
+    updatePushControls(error.message || 'Could not load push notification settings.', false, false);
+  }
+}
+
+async function enablePushNotifications() {
+  const messaging = nativeMessaging();
+  if (isNativeApp()) {
+    if (!messaging || !pushConfig?.androidPushEnabled) {
+      throw new Error('Firebase push notifications are not configured for this app.');
+    }
+    await setupNativePushListeners();
+    let permission = await messaging.checkPermissions();
+    if (permission.receive !== 'granted') permission = await messaging.requestPermissions();
+    if (permission.receive !== 'granted') throw new Error('Notification permission was not granted.');
+    fcmToken = await registerNativeDevice();
+    await api('/api/push-subscriptions', 'POST', { platform: 'android', token: fcmToken });
+    updatePushControls('Push notifications are enabled on this device.', true);
+    return;
+  }
+
+  if (!pushConfig?.webPushEnabled || !pushConfig.webPushPublicKey) {
+    throw new Error('Web Push notifications are not configured on the server.');
+  }
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') throw new Error('Notification permission was not granted.');
+  const registration = await navigator.serviceWorker.ready;
+  webPushSubscription = await registration.pushManager.getSubscription()
+    || await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: base64UrlToBytes(pushConfig.webPushPublicKey)
+    });
+  await api('/api/push-subscriptions', 'POST', {
+    platform: 'web', subscription: webPushSubscription.toJSON()
+  });
+  updatePushControls('Push notifications are enabled in this browser.', true);
+}
+
+async function disablePushNotifications() {
+  const messaging = nativeMessaging();
+  if (isNativeApp()) {
+    if (!messaging) throw new Error('Firebase notification support is unavailable in this app.');
+    if (fcmToken) await api('/api/push-subscriptions', 'DELETE', { platform: 'android', token: fcmToken });
+    await messaging.unregister();
+    fcmToken = null;
+  } else {
+    const registration = await navigator.serviceWorker.ready;
+    const subscription = webPushSubscription || await registration.pushManager.getSubscription();
+    if (subscription) {
+      await api('/api/push-subscriptions', 'DELETE', {
+        platform: 'web', ...subscription.toJSON()
+      });
+      await subscription.unsubscribe();
+    }
+    webPushSubscription = null;
+  }
+  updatePushControls('Push notifications are disabled on this device.', false);
+}
+
+$('pushToggleBtn').onclick = async () => {
+  const button = $('pushToggleBtn');
+  button.disabled = true;
+  try {
+    if (button.textContent === 'Disable notifications') await disablePushNotifications();
+    else await enablePushNotifications();
+  } catch (error) {
+    $('pushStatus').textContent = error.message || 'Could not update push notification settings.';
+  } finally {
+    button.disabled = false;
+  }
+};
 
 /* ---------- Friends ---------- */
 async function loadFriends() { try { friends = await api('/api/friends'); renderFriends(); } catch (x) { if (x.status === 401) logout(); } }

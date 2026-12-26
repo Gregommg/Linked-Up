@@ -192,6 +192,11 @@ canvas{width:100%;max-width:600px;background:var(--bg);border:2px solid var(--li
 
     <section id="communityView">
       <div class="card">
+        <h3>Push notifications</h3>
+        <p class="small" id="pushStatus" aria-live="polite">Checking notification support…</p>
+        <button id="pushToggleBtn" class="sec" type="button" disabled>Enable notifications</button>
+      </div>
+      <div class="card">
         <h3>Add a friend</h3>
         <div class="row"><input id="friendName" placeholder="Their username"><button id="addBtn">Add</button></div>
         <div class="err" id="friendErr"></div>
@@ -204,6 +209,7 @@ canvas{width:100%;max-width:600px;background:var(--bg);border:2px solid var(--li
 
 <script src="config.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.7.5/socket.io.min.js"></script>
+<script src="native-push.js"></script>
 <script src="app.js"></script>
 <script src="install.js"></script>
 </body>

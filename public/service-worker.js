@@ -1,8 +1,9 @@
-const CACHE_NAME = 'linked-up-shell-v8';
+const CACHE_NAME = 'linked-up-shell-v9';
 const APP_SHELL = [
   '/',
   '/index.html',
   '/app.js',
+  '/native-push.js',
   '/config.js',
   '/install.js',
   '/favicon.ico?v=7',
@@ -58,4 +59,45 @@ self.addEventListener('fetch', event => {
       })
       .catch(() => caches.match(request))
   );
+});
+
+self.addEventListener('push', event => {
+  let payload = {};
+  try {
+    payload = event.data ? event.data.json() : {};
+  } catch {
+    payload = { title: 'Linked Up', body: 'You have a new notification.' };
+  }
+
+  event.waitUntil((async () => {
+    await self.registration.showNotification(payload.title || 'Linked Up', {
+      body: payload.body || '',
+      icon: '/icons/icon-192.png',
+      badge: '/icons/icon-192.png',
+      tag: payload.data && payload.data.type,
+      data: payload.data || { url: '/' }
+    });
+  })());
+});
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const data = event.notification.data || {};
+    let target = new URL(data.url || '/', self.location.origin);
+    if (data.type === 'game_invite' && data.code) {
+      target.searchParams.set('invite', data.code);
+      if (data.teamId) target.searchParams.set('teamId', data.teamId);
+    }
+    if (target.origin !== self.location.origin) target = new URL('/', self.location.origin);
+
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of windows) {
+      if (client.url.startsWith(self.location.origin)) {
+        await client.navigate(target.href);
+        return client.focus();
+      }
+    }
+    return self.clients.openWindow(target.href);
+  })());
 });

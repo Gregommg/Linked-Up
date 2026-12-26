@@ -5,6 +5,7 @@ const express = require('express'), cors = require('cors');
 const bcrypt = require('bcryptjs'), jwt = require('jsonwebtoken');
 const { Server } = require('socket.io');
 const db = require('./models');
+const push = require('./push');
 const { Room, ClashArena, MAX_PLAYERS, MAX_TEAMS } = require('./game');
 
 const PORT = process.env.PORT || 3000;
@@ -57,6 +58,35 @@ app.post('/api/login', wrap(async (req, res) => {
 }));
 
 app.get('/api/me', auth, (req, res) => res.json({ id: req.user.id, username: req.user.username }));
+
+app.get('/api/notifications/config', (req, res) => res.json(push.getConfig()));
+
+app.post('/api/push-subscriptions', auth, wrap(async (req, res) => {
+  const subscription = push.normalizeSubscription(req.body);
+  if (!push.isProviderEnabled(subscription.platform)) {
+    throw fail(503, `${subscription.platform === 'web' ? 'Web Push' : 'Firebase'} notifications are not configured.`);
+  }
+  if (subscription.platform === 'web') {
+    await db.saveWebPushSubscription({
+      id: randomUUID(), userId: req.user.id, ...subscription
+    });
+  } else {
+    await db.saveAndroidPushSubscription({
+      id: randomUUID(), userId: req.user.id, ...subscription
+    });
+  }
+  res.json({ ok: true });
+}));
+
+app.delete('/api/push-subscriptions', auth, wrap(async (req, res) => {
+  const subscription = push.normalizeSubscriptionReference(req.body);
+  if (subscription.platform === 'web') {
+    await db.deleteWebPushSubscription(req.user.id, subscription.endpoint);
+  } else {
+    await db.deleteAndroidPushSubscription(req.user.id, subscription.token);
+  }
+  res.json({ ok: true });
+}));
 
 app.get('/api/highscores', auth, wrap(async (req, res) => {
   const { user, leaders } = await db.getHighScores(req.user.id);
@@ -123,6 +153,11 @@ app.get('/api/friends', auth, wrap(async (req, res) => {
   res.json(out);
 }));
 const ping = id => io.to('u:' + id).emit('friends:update');
+const sendPushNotification = (userId, notification) => {
+  push.notifyUser(db, userId, notification).catch(error => {
+    console.error(`Could not send push notification to user ${userId}:`, error.message);
+  });
+};
 
 app.post('/api/friends/request', auth, wrap(async (req, res) => {
   const target = await db.findUserByUsername(String(req.body.username || '').trim().toLowerCase());
@@ -131,7 +166,16 @@ app.post('/api/friends/request', auth, wrap(async (req, res) => {
   const existing = await db.findFriendshipBetween(req.user.id, target.id);
   if (existing) {
     if (existing.status === 'accepted') throw fail(409, 'You are already friends.');
-    if (existing.recipient === req.user.id) { await db.updateFriendshipStatus(existing.id, 'accepted'); ping(target.id); return res.json({ ok: true, accepted: true }); }
+    if (existing.recipient === req.user.id) {
+      await db.updateFriendshipStatus(existing.id, 'accepted');
+      ping(target.id);
+      sendPushNotification(target.id, {
+        title: 'Friend request accepted',
+        body: `${req.user.username} accepted your friend request.`,
+        type: 'friend_accepted'
+      });
+      return res.json({ ok: true, accepted: true });
+    }
     throw fail(409, 'Request already sent.');
   }
   try {
@@ -141,14 +185,25 @@ app.post('/api/friends/request', auth, wrap(async (req, res) => {
     throw error;
   }
   ping(target.id);
+  sendPushNotification(target.id, {
+    title: 'New friend request',
+    body: `${req.user.username} sent you a friend request.`,
+    type: 'friend_request'
+  });
   res.json({ ok: true });
 }));
 
 app.post('/api/friends/respond', auth, wrap(async (req, res) => {
   const f = await db.findFriendshipById(req.body.id);
   if (!f || f.recipient !== req.user.id || f.status !== 'pending') throw fail(404, 'Request not found.');
-  if (req.body.accept) await db.updateFriendshipStatus(f.id, 'accepted');
-  else await db.deleteFriendshipById(f.id);
+  if (req.body.accept) {
+    await db.updateFriendshipStatus(f.id, 'accepted');
+    sendPushNotification(f.requester, {
+      title: 'Friend request accepted',
+      body: `${req.user.username} accepted your friend request.`,
+      type: 'friend_accepted'
+    });
+  } else await db.deleteFriendshipById(f.id);
   ping(f.requester);
   res.json({ ok: true });
 }));
@@ -340,6 +395,12 @@ io.on('connection', socket => {
         invite = { ...invite, teamId: team.id };
       } else if (room.players.length >= MAX_PLAYERS) return err('Your room is full (4 players).');
       io.to('u:' + friendId).emit('invite', invite);
+      sendPushNotification(friendId, {
+        title: 'Game invitation',
+        body: `${me.username} invited you to play.`,
+        type: 'game_invite',
+        data: { from: me.username, code: c, ...(invite.teamId ? { teamId: invite.teamId } : {}) }
+      });
       socket.emit('toast', 'Invite sent!');
     } catch { err('Could not send invite.'); }
   });

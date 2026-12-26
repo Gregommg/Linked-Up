@@ -21,7 +21,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .node-version
           cache: npm
 
       - name: Set up Java
@@ -39,6 +39,9 @@ jobs:
       - name: Install Node dependencies
         run: npm ci
 
+      - name: Build native notification bridge
+        run: npm run build:client
+
       - name: Configure app backend
         run: node scripts/configure-mobile.js
         env:
@@ -46,9 +49,16 @@ jobs:
 
       - name: Create and sync Android project
         run: |
-          npx cap add android
+          npm run cap -- add android
+          if [ -z "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            echo "::error::Set the GOOGLE_SERVICES_JSON_BASE64 repository secret to build the Android app with push notifications."
+            exit 1
+          fi
+          printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > android/app/google-services.json
           node scripts/configure-android.js
-          npx cap sync android
+          npm run cap -- sync android
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
 
       - name: Build debug APK
         run: cd android && ./gradlew assembleDebug
